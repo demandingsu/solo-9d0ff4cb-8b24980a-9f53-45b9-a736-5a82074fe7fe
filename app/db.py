@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS matches (
     pair_key       TEXT    NOT NULL,
     created_at     TEXT    NOT NULL,
     updated_at     TEXT,
-    withdrawn_at   TEXT
+    withdrawn_at   TEXT,
+    archive_seq    INTEGER                           -- 封存序号：撤场时单调递增
 );
 
 -- 同一轮次同一对球员至多一条现行场次
@@ -66,6 +67,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_active_pair
 CREATE UNIQUE INDEX IF NOT EXISTS uq_active_table
     ON matches(round, table_no)
     WHERE status = 'active' AND table_no IS NOT NULL;
+"""
+
+# 历史页封存列表索引：按 archive_seq 倒序翻页、按场次号定位都走它，
+# 每页只取本页记录 + 1 条用于判断是否还能翻页。
+# 注意不能放进 SCHEMA：旧数据卷的 matches 表还没有 archive_seq 列，
+# 必须先经 _migrate_archive_seq 补列回填后才能建这个索引。
+ARCHIVE_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_matches_archive_seq
+    ON matches(archive_seq) WHERE status = 'withdrawn'
 """
 
 # 内置六名球员与抽签号（抽签号全局唯一，升序即小号在前）
@@ -126,9 +136,38 @@ def close_db(exc: BaseException | None = None) -> None:
         conn.close()
 
 
+def _migrate_archive_seq(conn: sqlite3.Connection) -> None:
+    """旧数据卷迁移：给 matches 补 archive_seq 列并回填已封存记录。
+
+    回填按撤场时间升序、同秒按场次号升序编号，因此 archive_seq 倒序展示
+    正好是“撤场时间倒序、同秒场次号倒序”。幂等：每次启动都会跑，
+    没有待回填记录时什么也不做。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(matches)")}
+    if "archive_seq" not in cols:
+        conn.execute("ALTER TABLE matches ADD COLUMN archive_seq INTEGER")
+    pending = conn.execute(
+        """SELECT id FROM matches
+            WHERE status = 'withdrawn' AND archive_seq IS NULL
+            ORDER BY COALESCE(withdrawn_at, updated_at, created_at, ''), id"""
+    ).fetchall()
+    if not pending:
+        return
+    seq = conn.execute(
+        "SELECT COALESCE(MAX(archive_seq), 0) AS s FROM matches"
+    ).fetchone()["s"]
+    for row in pending:
+        seq += 1
+        conn.execute(
+            "UPDATE matches SET archive_seq = ? WHERE id = ?", (seq, row["id"])
+        )
+
+
 def init_schema_and_seed(conn: sqlite3.Connection) -> None:
     """建表并播种，幂等，可被多个 gunicorn worker 并发调用。"""
     conn.executescript(SCHEMA)
+    _migrate_archive_seq(conn)
+    conn.execute(ARCHIVE_INDEX_SQL)
     conn.executemany(
         "INSERT OR IGNORE INTO players (id, name, group_name, draw_no)"
         " VALUES (?, ?, ?, ?)",

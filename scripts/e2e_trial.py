@@ -13,9 +13,16 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 from urllib.parse import urlencode
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:5000").rstrip("/")
+
+# flash 提示通过会话 cookie 传递（定位失败 -> 重定向回当前页 -> 页面显示原因），
+# 所以整个剧本共用一个带 cookie 的 opener。
+OPENER = urllib.request.build_opener(
+    urllib.request.HTTPCookieProcessor(CookieJar())
+)
 
 failures: list[str] = []
 passed = 0
@@ -44,7 +51,7 @@ def call(method: str, path: str, *, form=None, body=None):
         BASE + path, data=data, headers=headers, method=method
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with OPENER.open(req, timeout=10) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
@@ -197,6 +204,57 @@ def main() -> int:
     check("首页显示决赛选手姓名",
           status == 200 and "finalist-names" in home
           and "陈一鸣" in home and "林浩然" in home)
+
+    # 9) 历史页：现行单列 / 按号定位 / 快照翻页 ------------------------------
+    status, hist = call("GET", "/history")
+    check("历史页分“现行场次 / 封存记录”两栏",
+          status == 200 and 'data-testid="active-table"' in hist
+          and 'data-testid="archive-table"' in hist)
+    check("历史页带按号定位表单与「从头查看」链接",
+          'data-testid="locate-form"' in hist and 'data-testid="fresh-start"' in hist)
+
+    # 按号定位到已封存的 m1：重定向后落在以 m1 开头的封存页
+    status, located = call("GET", f"/history?match={m1}")
+    first_row = re.search(r'data-testid="history-row-(\d+)"', located)
+    check("按号定位 m1 后该场在封存页首行",
+          status == 200 and first_row and int(first_row.group(1)) == m1,
+          f"status={status}")
+
+    # 定位现行场次 / 不存在的场次：保留当前页并提示原因
+    status, miss = call("GET", f"/history?match={m2}")
+    check("定位现行场次 -> 提示“尚未封存”", "尚未封存" in miss)
+    status, miss = call("GET", "/history?match=999999")
+    check("定位不存在的场次 -> 提示“不存在”", "不存在" in miss)
+
+    # 再撤下 m2：成为更新的封存；定位 m1 的页面看不到 m2，但能往更新翻
+    call("POST", f"/matches/{m2}/withdraw", form={})
+    status, located = call("GET", f"/history?match={m1}")
+    rows = re.findall(r'data-testid="history-row-(\d+)"', located)
+    check("定位 m1 的页只含 m1 及更早封存（看不到更新的 m2）",
+          rows == [str(m1)], f"rows={rows}")
+    newer = re.search(r'data-testid="pager-newer"\s+href="([^"]+)"', located)
+    check("定位页提供“更新的记录”翻页链接", newer is not None)
+    if newer:
+        status, newer_page = call("GET", newer.group(1).replace("&amp;", "&"))
+        check("往更新翻一页能看到 m2",
+              f'data-testid="history-row-{m2}"' in newer_page)
+
+    # 翻页中途撤场：旧快照链接看不到新封存；「从头查看」才纳入
+    status, page1 = call("GET", "/history")
+    asof_m = re.search(r'name="asof" value="(\d+)"', page1)
+    check("历史页带快照锚点 asof", asof_m is not None)
+    asof = asof_m.group(1) if asof_m else "0"
+    call("POST", f"/matches/{m3}/withdraw", form={})   # 中途又撤一场
+    status, snap = call("GET", f"/history?asof={asof}")
+    check("同一快照内看不到中途撤下的 m3",
+          f'data-testid="history-row-{m3}"' not in snap)
+    status, miss = call("GET", f"/history?match={m3}&asof={asof}")
+    check("快照内定位新封存 -> 提示“打开之后才封存”",
+          "打开之后才封存" in miss)
+    status, fresh = call("GET", "/history")
+    top = re.search(r'data-testid="history-row-(\d+)"', fresh)
+    check("「从头查看」后 m3 立即出现在封存页首行",
+          top is not None and int(top.group(1)) == m3)
 
     print()
     if failures:

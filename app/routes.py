@@ -13,15 +13,19 @@ from flask import (
 
 from .db import get_db
 from .services import (
+    ARCHIVE_PAGE_SIZE,
     DuplicateActivePair,
     MatchGoneError,
     active_semifinals,
+    archived_page,
     build_state,
     champion,
     create_repair,
+    current_archive_seq,
     finalists_state,
     get_match,
     list_matches,
+    list_players,
     move_to_table,
     record_score,
     repair_from_withdrawn,
@@ -150,11 +154,83 @@ def match_page(match_id: int):
 
 @bp.get("/history")
 def history():
-    rows = list_matches(get_db())
-    players = get_db().execute(
-        "SELECT * FROM players ORDER BY group_name, draw_no"
-    ).fetchall()
-    return render_template("history.html", matches=rows, players=players)
+    """历史页：现行场次单列 + 封存记录倒序分页（每页最多 20 条）。
+
+    查询参数：
+      asof   —— 快照锚点（首次打开列表时的最大封存序号），本轮定位与翻页
+                只看 archive_seq <= asof 的封存；缺省 = 当前最大序号（从头查看）。
+      start  —— 按号定位落点：从该封存序号（含）往更早看；
+      before —— 往更早翻页（archive_seq 严格小于它）；
+      after  —— 往更新翻页（archive_seq 严格大于它）；
+      match  —— 按场次号定位：在本轮快照内找到该场后跳转到 start。
+    所有翻页/定位状态都在 URL 里，重启后原链接照常可用。
+    """
+    conn = get_db()
+    args = request.args
+
+    asof = args.get("asof", type=int)
+    if asof is None:
+        # 首次打开 / 点「从头查看」：锚定当前已封存集合，
+        # 之后新开的列表能立即看到刚提交的封存。
+        asof = current_archive_seq(conn)
+    start = args.get("start", type=int)
+    before = args.get("before", type=int)
+    after = args.get("after", type=int)
+
+    def current_view_url() -> str:
+        params: dict = {"asof": asof}
+        if start is not None:
+            params["start"] = start
+        elif before is not None:
+            params["before"] = before
+        elif after is not None:
+            params["after"] = after
+        return url_for("web.history", **params)
+
+    # 按场次号定位：不在本轮列表（快照）里时，保留当前页并提示原因
+    match_no = args.get("match", type=int)
+    if match_no is not None:
+        row = conn.execute(
+            "SELECT id, status, archive_seq FROM matches WHERE id = ?",
+            (match_no,),
+        ).fetchone()
+        if row is None:
+            flash(f"场次 #{match_no} 不存在，已保留当前页。", "err")
+            return redirect(current_view_url())
+        if row["status"] != "withdrawn" or row["archive_seq"] is None:
+            flash(
+                f"场次 #{match_no} 是现行场次，尚未封存，"
+                "请见上方“现行场次”；已保留当前页。",
+                "err",
+            )
+            return redirect(current_view_url())
+        if row["archive_seq"] > asof:
+            flash(
+                f"场次 #{match_no} 是本次列表打开之后才封存的，不在本轮列表中；"
+                "点「从头查看」可把它纳入。已保留当前页。",
+                "err",
+            )
+            return redirect(current_view_url())
+        return redirect(
+            url_for("web.history", asof=asof, start=row["archive_seq"])
+        )
+
+    rows, has_older, has_newer = archived_page(
+        conn, asof=asof, start=start, before=before, after=after
+    )
+    return render_template(
+        "history.html",
+        active_matches=list_matches(conn, active_only=True),
+        archived=rows,
+        players=list_players(conn),
+        asof=asof,
+        start=start,
+        before=before,
+        after=after,
+        has_older=has_older,
+        has_newer=has_newer,
+        page_size=ARCHIVE_PAGE_SIZE,
+    )
 
 
 @bp.get("/api/state")

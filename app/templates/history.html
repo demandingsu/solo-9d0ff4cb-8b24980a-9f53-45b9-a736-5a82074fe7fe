@@ -2,10 +2,40 @@
 {% block title %}历史对阵 / 撤场记录 · 裁判台{% endblock %}
 {% block content %}
 
+{% macro round_cell(m) %}
+  <td>
+    {% if m.round == 'SF' %}半决赛
+    {% elif m.round == 'F' %}决赛
+    {% else %}{{ m.round }}{% endif %}
+    {% if m.bracket_code and m.bracket_code != 'REPAIR' %}
+      <span class="badge badge-code">{{ m.bracket_code }}</span>
+    {% elif m.bracket_code == 'REPAIR' %}
+      <span class="badge badge-repair">重配</span>
+    {% endif %}
+  </td>
+{% endmacro %}
+
+{% macro matchup_cells(m) %}
+  <td>{{ m.table_no if m.table_no in [1,2] else '—' }}{% if m.table_no == 1 %}号台{% elif m.table_no == 2 %}号台{% endif %}</td>
+  <td class="matchup-cell">
+    {{ m.player1_name or '待定' }}
+    <span class="muted">vs</span>
+    {{ m.player2_name or '待定' }}
+  </td>
+  <td class="score-cell" data-testid="history-score-{{ m.id }}">
+    {% if m.score1 is not none %}
+      <strong>{{ m.score1 }} : {{ m.score2 }}</strong>
+    {% else %}
+      <span class="muted">未记分</span>
+    {% endif %}
+  </td>
+{% endmacro %}
+
 <section class="panel">
   <div class="panel-head">
     <h2>历史对阵与撤场记录</h2>
-    <p class="hint">所有半决赛/决赛场次都在这里：现行、手动撤下、因小组对阵更新而封存的记录及其比分均可查。重新配对一定产生空白的新场次。</p>
+    <p class="hint">现行场次单列在上方；下方封存记录按撤场先后倒序（最新在前），每页最多 {{ page_size }} 条。
+      输入场次号可从该场开始往更早翻，也能翻回更新的记录；重新配对一定产生空白的新场次。</p>
   </div>
 
   <div class="card">
@@ -37,7 +67,8 @@
   </div>
 
   <div class="card">
-    <table class="table history-table" data-testid="history-table">
+    <h3>现行场次</h3>
+    <table class="table history-table" data-testid="active-table">
       <thead>
         <tr>
           <th>场次</th><th>轮次</th><th>球台</th><th>对阵</th>
@@ -45,74 +76,109 @@
         </tr>
       </thead>
       <tbody>
-      {% for m in matches %}
-        <tr class="{{ 'row-withdrawn' if m.status == 'withdrawn' else '' }}"
-            data-testid="history-row-{{ m.id }}" data-status="{{ m.status }}">
+      {% for m in active_matches %}
+        <tr data-testid="active-row-{{ m.id }}" data-status="{{ m.status }}">
           <td>#{{ m.id }}</td>
-          <td>
-            {% if m.round == 'SF' %}半决赛
-            {% elif m.round == 'F' %}决赛
-            {% else %}{{ m.round }}{% endif %}
-            {% if m.bracket_code and m.bracket_code != 'REPAIR' %}
-              <span class="badge badge-code">{{ m.bracket_code }}</span>
-            {% elif m.bracket_code == 'REPAIR' %}
-              <span class="badge badge-repair">重配</span>
-            {% endif %}
-          </td>
-          <td>{{ m.table_no if m.table_no in [1,2] else '—' }}{% if m.table_no == 1 %}号台{% elif m.table_no == 2 %}号台{% endif %}</td>
-          <td class="matchup-cell">
-            {{ m.player1_name or '待定' }}
-            <span class="muted">vs</span>
-            {{ m.player2_name or '待定' }}
-          </td>
-          <td class="score-cell" data-testid="history-score-{{ m.id }}">
-            {% if m.score1 is not none %}
-              <strong>{{ m.score1 }} : {{ m.score2 }}</strong>
-            {% else %}
-              <span class="muted">未记分</span>
-            {% endif %}
-          </td>
-          <td>
-            {% if m.status == 'active' %}
-              <span class="badge badge-active">现行</span>
-            {% else %}
-              <span class="badge badge-withdrawn">已撤下</span>
-            {% endif %}
-          </td>
-          <td class="muted small">
-            {% if m.status == 'withdrawn' %}
-              {{ '小组对阵更新封存' if m.withdraw_reason == 'lineup_update' else '手动撤场' }}
-              <br>{{ m.withdrawn_at or '' }}
-            {% else %}
-              创建 {{ m.created_at }}
-            {% endif %}
-          </td>
+          {{ round_cell(m) }}
+          {{ matchup_cells(m) }}
+          <td><span class="badge badge-active">现行</span></td>
+          <td class="muted small">创建 {{ m.created_at }}</td>
           <td class="actions-cell">
             <a class="btn btn-ghost btn-sm"
-               href="{{ url_for('web.match_page', match_id=m.id) }}">
-              {{ '查看/旧页面' if m.status == 'withdrawn' else '记分页' }}
-            </a>
-            {% if m.status == 'active' %}
-              <form method="post" class="inline-form"
-                    action="{{ url_for('web.withdraw', match_id=m.id) }}"
-                    onsubmit="return confirm('确认撤下场次 #{{ m.id }}？');">
-                <button class="btn btn-danger btn-sm" type="submit"
-                        data-testid="history-withdraw-{{ m.id }}">撤下</button>
-              </form>
-            {% else %}
-              <form method="post" class="inline-form"
-                    action="{{ url_for('web.re_pair', match_id=m.id) }}">
-                <button class="btn btn-warn btn-sm" type="submit"
-                        data-testid="history-repair-{{ m.id }}">同两人重配</button>
-              </form>
-            {% endif %}
+               href="{{ url_for('web.match_page', match_id=m.id) }}">记分页</a>
+            <form method="post" class="inline-form"
+                  action="{{ url_for('web.withdraw', match_id=m.id) }}"
+                  onsubmit="return confirm('确认撤下场次 #{{ m.id }}？');">
+              <button class="btn btn-danger btn-sm" type="submit"
+                      data-testid="history-withdraw-{{ m.id }}">撤下</button>
+            </form>
           </td>
         </tr>
       {% else %}
-        <tr><td colspan="8" class="muted">暂无淘汰赛记录。请先在裁判台整表提交小组比分。</td></tr>
+        <tr><td colspan="8" class="muted">当前没有现行场次。</td></tr>
       {% endfor %}
       </tbody>
     </table>
+  </div>
+
+  <div class="card">
+    <div class="archive-head">
+      <h3>封存记录<small class="muted">（按撤场先后倒序，每页最多 {{ page_size }} 条）</small></h3>
+      <form method="get" action="{{ url_for('web.history') }}"
+            class="locate-form" data-testid="locate-form">
+        <input type="hidden" name="asof" value="{{ asof }}">
+        {% if start is not none %}<input type="hidden" name="start" value="{{ start }}">{% endif %}
+        {% if before is not none %}<input type="hidden" name="before" value="{{ before }}">{% endif %}
+        {% if after is not none %}<input type="hidden" name="after" value="{{ after }}">{% endif %}
+        <label>场次号
+          <input type="number" name="match" min="1" step="1" required
+                 inputmode="numeric" placeholder="如 12"
+                 data-testid="locate-input" aria-label="要定位的场次号">
+        </label>
+        <button class="btn btn-primary btn-sm" type="submit"
+                data-testid="locate-submit">按号定位</button>
+      </form>
+      <a class="btn btn-ghost btn-sm" href="{{ url_for('web.history') }}"
+         data-testid="fresh-start" title="重新锚定列表，纳入之后新封存的记录">↻ 从头查看（纳入新封存）</a>
+    </div>
+    <p class="hint" data-testid="archive-snapshot-note">
+      本轮列表只含打开时已封存的记录（封存序号 ≤ {{ asof }}）；
+      翻页与按号定位都在这个范围内进行，此后新撤下的场次请点「从头查看」纳入。
+    </p>
+
+    <table class="table history-table" data-testid="archive-table">
+      <thead>
+        <tr>
+          <th>场次</th><th>轮次</th><th>球台</th><th>对阵</th>
+          <th>比分</th><th>封存原因</th><th>封存时间</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for m in archived %}
+        <tr class="row-withdrawn"
+            data-testid="history-row-{{ m.id }}" data-status="{{ m.status }}">
+          <td>#{{ m.id }}
+            <span class="muted small" title="封存序号">№{{ m.archive_seq }}</span>
+          </td>
+          {{ round_cell(m) }}
+          {{ matchup_cells(m) }}
+          <td class="muted small">
+            {{ '小组对阵更新封存' if m.withdraw_reason == 'lineup_update' else '手动撤场' }}
+          </td>
+          <td class="muted small">{{ m.withdrawn_at or '—' }}</td>
+          <td class="actions-cell">
+            <a class="btn btn-ghost btn-sm"
+               href="{{ url_for('web.match_page', match_id=m.id) }}">查看/旧页面</a>
+            <form method="post" class="inline-form"
+                  action="{{ url_for('web.re_pair', match_id=m.id) }}">
+              <button class="btn btn-warn btn-sm" type="submit"
+                      data-testid="history-repair-{{ m.id }}">同两人重配</button>
+            </form>
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="8" class="muted">本轮列表中没有封存记录。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    {% if archived %}
+    <div class="pager" data-testid="pager">
+      <span>
+        {% if has_newer %}
+        <a class="btn btn-ghost btn-sm" data-testid="pager-newer"
+           href="{{ url_for('web.history', asof=asof, after=archived[0].archive_seq) }}">← 更新的记录</a>
+        {% endif %}
+      </span>
+      <span class="muted small">本页 {{ archived|length }} 条</span>
+      <span>
+        {% if has_older %}
+        <a class="btn btn-ghost btn-sm" data-testid="pager-older"
+           href="{{ url_for('web.history', asof=asof, before=archived[-1].archive_seq) }}">更早的封存 →</a>
+        {% endif %}
+      </span>
+    </div>
+    {% endif %}
   </div>
 </section>
 {% endblock %}

@@ -91,6 +91,104 @@ def list_matches(
     return conn.execute(" ".join(sql), params).fetchall()
 
 
+# --------------------------------------------------------------------------- #
+# 封存列表（历史页）：archive_seq 单调递增，倒序即“最新封存的在前”
+# --------------------------------------------------------------------------- #
+
+#: 历史页每页最多显示的封存记录数
+ARCHIVE_PAGE_SIZE = 20
+
+_ARCHIVE_SELECT = """
+    SELECT m.*, p1.name AS player1_name, p1.draw_no AS player1_draw,
+           p1.group_name AS player1_group,
+           p2.name AS player2_name, p2.draw_no AS player2_draw,
+           p2.group_name AS player2_group
+      FROM matches m
+      LEFT JOIN players p1 ON p1.id = m.player1_id
+      LEFT JOIN players p2 ON p2.id = m.player2_id
+     WHERE m.status = 'withdrawn' AND m.archive_seq IS NOT NULL
+"""
+
+
+def current_archive_seq(conn: sqlite3.Connection) -> int:
+    """当前已封存的最大序号，即“首次打开列表”时的快照上界 asof。"""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(archive_seq), 0) AS s FROM matches"
+        " WHERE status = 'withdrawn'"
+    ).fetchone()
+    return int(row["s"])
+
+
+def _archive_seq_exists(conn: sqlite3.Connection, asof: int, op: str, seq: int) -> bool:
+    """快照内是否还有比 seq 更新（>）或更早（<）的封存记录（走索引的 EXISTS）。"""
+    assert op in ("<", ">")
+    row = conn.execute(
+        f"""SELECT 1 FROM matches
+             WHERE status = 'withdrawn' AND archive_seq IS NOT NULL
+               AND archive_seq <= ? AND archive_seq {op} ?
+             LIMIT 1""",
+        (asof, seq),
+    ).fetchone()
+    return row is not None
+
+
+def archived_page(
+    conn: sqlite3.Connection,
+    *,
+    asof: int,
+    start: int | None = None,
+    before: int | None = None,
+    after: int | None = None,
+    limit: int = ARCHIVE_PAGE_SIZE,
+) -> tuple[list[sqlite3.Row], bool, bool]:
+    """取一页封存记录，按封存先后倒序（最新在前）返回。
+
+    快照：只看 archive_seq <= asof 的记录（首次打开列表时已封存的场次），
+    之后新封存的场次不会混入本轮定位与翻页。
+
+    游标（至多生效一个，优先级 start > before > after）：
+      start  —— 按号定位：从该序号（含）开始往更早看；
+      before —— 往更早翻：archive_seq 严格小于 before 的一页；
+      after  —— 往更新翻：archive_seq 严格大于 after 的一页。
+
+    只取本页 limit 条 + 1 条用于判断翻页方向是否还有记录；
+    反方向用一次索引 EXISTS 判断。返回 (rows, has_older, has_newer)。
+    """
+    sql = [_ARCHIVE_SELECT, "AND m.archive_seq <= ?"]
+    params: list[Any] = [asof]
+    ascending = False
+    if start is not None:
+        sql.append("AND m.archive_seq <= ?")
+        params.append(start)
+    elif before is not None:
+        sql.append("AND m.archive_seq < ?")
+        params.append(before)
+    elif after is not None:
+        sql.append("AND m.archive_seq > ?")
+        params.append(after)
+        ascending = True
+    sql.append(f"ORDER BY m.archive_seq {'ASC' if ascending else 'DESC'} LIMIT ?")
+    params.append(limit + 1)
+    fetched = conn.execute(" ".join(sql), params).fetchall()
+
+    extra = len(fetched) > limit
+    rows = list(fetched[:limit])
+    if ascending:
+        # “往更新翻”取的是升序，多出的第 limit+1 条在更新的方向；
+        # after 游标本身就在快照内，这一页下面必然还有更早的记录。
+        rows.reverse()
+        has_newer = extra
+        has_older = bool(rows) and _archive_seq_exists(
+            conn, asof, "<", rows[-1]["archive_seq"]
+        )
+    else:
+        has_older = extra
+        has_newer = bool(rows) and _archive_seq_exists(
+            conn, asof, ">", rows[0]["archive_seq"]
+        )
+    return rows, has_older, has_newer
+
+
 def active_semifinals(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return list_matches(conn, round_name="SF", active_only=True)
 
@@ -253,6 +351,23 @@ def _insert_match(
     return int(cur.lastrowid)
 
 
+def _seal_match(conn: sqlite3.Connection, match_id: int, reason: str) -> None:
+    """把场次置为 withdrawn（封存），并赋予单调递增的 archive_seq。
+
+    archive_seq 用一条 UPDATE 内的子查询取 MAX+1，同一事务里多次封存
+    会依次递增；历史页按它倒序分页、做快照锚点。
+    """
+    conn.execute(
+        """UPDATE matches
+              SET status = 'withdrawn', withdraw_reason = ?,
+                  withdrawn_at = ?, updated_at = ?,
+                  archive_seq = (SELECT COALESCE(MAX(archive_seq), 0) + 1
+                                   FROM matches)
+            WHERE id = ?""",
+        (reason, now_iso(), now_iso(), match_id),
+    )
+
+
 def reconcile_semifinals(conn: sqlite3.Connection) -> None:
     """按最新排名把两条规则对阵与现行场次记录调和。
 
@@ -291,13 +406,7 @@ def reconcile_semifinals(conn: sqlite3.Connection) -> None:
         has_score = m["score1"] is not None or m["score2"] is not None
         manual_repair = m["bracket_code"] == "REPAIR"
         if has_score or manual_repair:
-            conn.execute(
-                """UPDATE matches
-                      SET status='withdrawn', withdraw_reason='lineup_update',
-                          withdrawn_at=?
-                    WHERE id=?""",
-                (now_iso(), m["id"]),
-            )
+            _seal_match(conn, m["id"], "lineup_update")
         else:
             conn.execute("DELETE FROM matches WHERE id=?", (m["id"],))
 
@@ -342,11 +451,7 @@ def reconcile_final(conn: sqlite3.Connection) -> None:
             if m["score1"] is None and m["score2"] is None:
                 conn.execute("DELETE FROM matches WHERE id=?", (m["id"],))
             else:
-                conn.execute(
-                    "UPDATE matches SET status='withdrawn',"
-                    " withdraw_reason='lineup_update', withdrawn_at=? WHERE id=?",
-                    (now_iso(), m["id"]),
-                )
+                _seal_match(conn, m["id"], "lineup_update")
         return
 
     w1, w2 = fs["winners"][0]["player"]["id"], fs["winners"][1]["player"]["id"]
@@ -358,11 +463,7 @@ def reconcile_final(conn: sqlite3.Connection) -> None:
         if m["score1"] is None and m["score2"] is None:
             conn.execute("DELETE FROM matches WHERE id=?", (m["id"],))
         else:
-            conn.execute(
-                "UPDATE matches SET status='withdrawn',"
-                " withdraw_reason='lineup_update', withdrawn_at=? WHERE id=?",
-                (now_iso(), m["id"]),
-            )
+            _seal_match(conn, m["id"], "lineup_update")
     _insert_match(
         conn, round_name="F", code="F1", table_no=None, p1=w1, p2=w2
     )
@@ -469,11 +570,7 @@ def withdraw_match(
     if m is None:
         return None
     if m["status"] == "active":
-        conn.execute(
-            "UPDATE matches SET status='withdrawn', withdraw_reason=?,"
-            " withdrawn_at=?, updated_at=? WHERE id=?",
-            (reason, now_iso(), now_iso(), match_id),
-        )
+        _seal_match(conn, match_id, reason)
         conn.commit()
         if m["round"] == "SF":
             reconcile_final(conn)
